@@ -22,9 +22,11 @@ def get_base_url():
 
 
 class UpstreamError(Exception):
-    def __init__(self, status=502, retry_after=None):
+    def __init__(self, status=502, retry_after=None, reason='upstream_failure', upstream_status=None):
         self.status = status
         self.retry_after = retry_after
+        self.reason = reason
+        self.upstream_status = upstream_status
 
 
 class HavenClient:
@@ -49,11 +51,14 @@ class HavenClient:
         except HTTPError as error:
             retry=error.headers.get('Retry-After') if error.headers else None
             raise UpstreamError(error.code if error.code in (400,401,403,404,409,429) else 502,
-                                retry if retry and retry.isdigit() else None) from None
-        except (URLError,OSError,ValueError):
-            raise UpstreamError(502) from None
+                                retry if retry and retry.isdigit() else None,
+                                reason='http_error', upstream_status=error.code) from None
+        except (URLError,OSError):
+            raise UpstreamError(502, reason='connection_or_timeout') from None
+        except ValueError:
+            raise UpstreamError(502, reason='invalid_json') from None
         if not isinstance(payload,dict) or payload.get('success') is not True:
-            raise UpstreamError(502)
+            raise UpstreamError(502, reason='invalid_success_envelope')
         return payload
 
     def read(self, resource, args):
@@ -69,7 +74,7 @@ class HavenClient:
             raise ValueError('Page must be 1–100; limit 1–50.')
         payload=self.request('/'+resource+'?'+urlencode(filters),public=resource=='properties')
         rows=payload.get('data');meta=payload.get('meta')
-        if not isinstance(rows,list) or any(not isinstance(row,dict) for row in rows):raise UpstreamError(502)
+        if not isinstance(rows,list) or any(not isinstance(row,dict) for row in rows):raise UpstreamError(502, reason='invalid_records_shape')
         if resource=='properties':
             try:
                 clean=[]
@@ -78,7 +83,7 @@ class HavenClient:
                     if not row['available'] or (exact is not None and row['bedrooms']!=exact):continue
                     row['property_page_url']=raw.get('property_page_url')
                     clean.append(row)
-            except (ValueError,TypeError,KeyError,AttributeError):raise UpstreamError(502) from None
+            except (ValueError,TypeError,KeyError,AttributeError):raise UpstreamError(502, reason='invalid_property_shape') from None
         else:
             fields={'_id','id','full_name','message','status','date_created','scheduled_at',
                     'duration_minutes','move_in_date','occupants','title','description','priority','createdAt'}

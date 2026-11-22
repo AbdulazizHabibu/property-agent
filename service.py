@@ -2,6 +2,7 @@
 import copy
 import hmac
 import json
+import logging
 import os
 import secrets
 import threading
@@ -21,6 +22,7 @@ from staff_api import prepare_action
 from haven_service_client import HavenClient, UpstreamError
 
 app=FastAPI(title='Haven Assistant',docs_url=None,redoc_url=None,openapi_url=None)
+logger=logging.getLogger('uvicorn.error')
 
 class Context(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True)
@@ -261,16 +263,29 @@ Keep replies under 3500 characters. No desktop dialogs exist in this website.
 @app.post('/chat')
 def chat(body:ChatRequest):
     state=session_for(body)
+    started=time.monotonic()
+    request_id=secrets.token_hex(6)
+    logger.info('haven_chat start request=%s role=%s',request_id,body.context.active_role if body.context else 'guest')
     try:
         # Bound sensitive history; no credential is ever stored in the session.
         if len(json.dumps(state.history))>180000:
             state.history=[];state.seen.clear()
         reply=generate_reply(body,state)
+        logger.info('haven_chat success request=%s elapsed_ms=%d',request_id,(time.monotonic()-started)*1000)
         return {'reply':reply}
     except UpstreamError as error:
+        logger.warning('haven_chat failure request=%s dependency=haven status=%s upstream_status=%s reason=%s',
+                       request_id,error.status,error.upstream_status,error.reason)
         if error.status in (401,403):state.history=[];state.pending=None;state.seen.clear()
         raise HTTPException(error.status,'Haven request could not be completed.',headers={'Retry-After':error.retry_after} if error.retry_after else None) from None
-    except APIError:
+    except APIError as error:
+        # Do not log exception messages, request bodies, response bodies or headers.
+        logger.warning('haven_chat failure request=%s dependency=openai error_type=%s upstream_status=%s',
+                       request_id,type(error).__name__,getattr(error,'status_code',None))
         raise HTTPException(502,'AI service unavailable.') from None
+    except HTTPException as error:
+        logger.warning('haven_chat failure request=%s dependency=assistant status=%s reason=%s',
+                       request_id,error.status_code,error.detail)
+        raise
     finally:
         state.used=time.monotonic();state.lock.release()

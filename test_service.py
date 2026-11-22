@@ -83,6 +83,18 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(response.status_code,429)
         self.assertEqual(response.headers['Retry-After'],'12')
 
+    def test_failure_logs_identify_dependency_without_private_input(self):
+        value=body('tenant');value['message']='private-message-marker'
+        with self.assertLogs('uvicorn.error',level='WARNING') as logs:
+            with patch.object(s,'generate_reply',side_effect=UpstreamError(502,reason='invalid_records_shape')):
+                response=self.post(value)
+        self.assertEqual(response.status_code,502)
+        output=' '.join(logs.output)
+        self.assertIn('dependency=haven',output)
+        self.assertIn('invalid_records_shape',output)
+        self.assertNotIn('private-message-marker',output)
+        self.assertNotIn('delegation-one',output)
+
     def test_busy_conversation(self):
         state=s.session_for(s.ChatRequest(**body()))
         try:self.assertEqual(self.post().status_code,409)
