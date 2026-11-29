@@ -48,7 +48,10 @@ class ServiceTests(unittest.TestCase):
         with patch.object(s,'generate_reply',return_value='Available homes'):
             response=self.post()
         self.assertEqual(response.status_code,200)
-        self.assertEqual(response.json(),{'reply':'Available homes'})
+        self.assertEqual(response.json(),{
+            'reply':'Available homes',
+            'ui':{'property_cards':[],'property_results':None},
+        })
 
     def test_context_requires_token_without_echo(self):
         value=body('tenant');value['context']=None
@@ -212,6 +215,21 @@ class ServiceTests(unittest.TestCase):
             ai.return_value.__enter__.return_value.responses.create.side_effect=[first,answer]
             s.generate_reply(s.ChatRequest(**body()),state)
         self.assertEqual(state.selected_property_id,'cedar-1')
+
+    def test_property_cards_use_haven_data_not_model_text(self):
+        rows=[{
+            'id':'cedar-1','title':'Cedar Court','property_type':'Apartment',
+            'area':'Idu','address':'Idu, Abuja','bedrooms':2,'bathrooms':2,
+            'listing_intent':'rent','price':1200000,'currency':'NGN',
+            'price_period':'annual','images':['/images/cedar.jpg'],
+            'property_page_url':'https://haven.example/properties/cedar-1','available':True,
+        }]
+        card=s.property_cards(rows,'cedar-1')[0]
+        self.assertEqual(card['property_id'],'cedar-1')
+        self.assertEqual(card['price'],{'amount':1200000,'currency':'NGN','period':'annual'})
+        self.assertEqual(card['image_url'],'/images/cedar.jpg')
+        self.assertTrue(card['selected'])
+        self.assertIsNone(s.property_cards([{**rows[0],'property_page_url':'javascript:alert(1)'}])[0]['property_page_url'])
 
 
 class TransportTests(unittest.TestCase):

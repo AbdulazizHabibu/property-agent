@@ -9,6 +9,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from typing import Literal
+from urllib.parse import urlsplit
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -166,6 +167,7 @@ class Session:
     def __init__(self,identity,permissions):
         self.identity=identity;self.permissions=permissions;self.history=[];self.pending=None
         self.completed={};self.seen=set();self.recent_properties={};self.selected_property_id=None
+        self.response_properties=[];self.property_search_meta=None
         self.used=time.monotonic();self.lock=threading.Lock()
 
 sessions={};sessions_lock=threading.Lock()
@@ -186,7 +188,8 @@ def session_for(body):
         if not state.lock.acquire(blocking=False):raise HTTPException(409,'Conversation is busy.')
         if state.permissions!=permissions:
             state.history=[];state.pending=None;state.seen.clear();state.completed.clear()
-            state.recent_properties.clear();state.selected_property_id=None;state.permissions=permissions
+            state.recent_properties.clear();state.selected_property_id=None;state.response_properties=[]
+            state.property_search_meta=None;state.permissions=permissions
         state.used=now
         return state
 
@@ -299,6 +302,8 @@ capability briefly only after using the selected listing.
                     result=haven.read(resource,args)
                     if resource=='properties':
                         state.recent_properties={row['id']:row for row in result['records'] if isinstance(row.get('id'),str)}
+                        state.response_properties=result['records']
+                        state.property_search_meta=result.get('meta')
                         # A one-result search is an unambiguous active listing.
                         state.selected_property_id=next(iter(state.recent_properties),None) if len(state.recent_properties)==1 else None
                     for row in result['records']:
@@ -308,6 +313,44 @@ capability briefly only after using the selected listing.
                     result={'error':'Invalid filters or action details. Clarify rent/buy, price period, target record, or required fields; do not invent values.'}
                 conversation.append({'type':'function_call_output','call_id':call.call_id,'output':json.dumps(result)})
     raise HTTPException(502,'Tool limit reached.')
+
+
+def public_url(value):
+    """Return a listing URL only when it is a safe web or site-relative URL."""
+    if not isinstance(value,str) or not value:
+        return None
+    parsed=urlsplit(value)
+    if value.startswith('/') and not value.startswith('//'):
+        return value
+    if parsed.scheme=='https' and parsed.netloc and not parsed.username and not parsed.password:
+        return value
+    return None
+
+
+def property_cards(properties, selected_property_id=None):
+    """Create stable UI data from Haven results; model text never controls cards."""
+    cards=[]
+    for row in properties[:5]:
+        identifier=row.get('id')
+        if not isinstance(identifier,str):
+            continue
+        images=[image for image in row.get('images',[]) if isinstance(image,str) and image]
+        cards.append({
+            'property_id':identifier,
+            'title':row.get('title'),
+            'property_type':row.get('property_type'),
+            'location':{'area':row.get('area'),'address':row.get('address')},
+            'bedrooms':row.get('bedrooms'),
+            'bathrooms':row.get('bathrooms'),
+            'listing_intent':row.get('listing_intent'),
+            'price':{'amount':row.get('price'),'currency':row.get('currency'),'period':row.get('price_period')},
+            'image_url':images[0] if images else None,
+            'image_urls':images,
+            'property_page_url':public_url(row.get('property_page_url')),
+            'available':row.get('available') is True,
+            'selected':identifier==selected_property_id,
+        })
+    return cards
 
 @app.post('/chat')
 def chat(body:ChatRequest):
@@ -319,9 +362,17 @@ def chat(body:ChatRequest):
         # Bound sensitive history; no credential is ever stored in the session.
         if len(json.dumps(state.history))>180000:
             state.history=[];state.seen.clear()
+        # UI data belongs only to this HTTP response, never a later message.
+        state.response_properties=[];state.property_search_meta=None
         reply=generate_reply(body,state)
         logger.info('haven_chat success request=%s elapsed_ms=%d',request_id,(time.monotonic()-started)*1000)
-        return {'reply':reply}
+        return {
+            'reply':reply,
+            'ui':{
+                'property_cards':property_cards(state.response_properties,state.selected_property_id),
+                'property_results':state.property_search_meta,
+            },
+        }
     except UpstreamError as error:
         logger.warning('haven_chat failure request=%s dependency=haven status=%s upstream_status=%s reason=%s',
                        request_id,error.status,error.upstream_status,error.reason)
