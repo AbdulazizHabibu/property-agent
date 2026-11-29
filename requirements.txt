@@ -3,3 +3,5 @@ python-dotenv==1.2.4
 fastapi==0.163.1
 uvicorn==0.54.0
 httpx==0.28.1
+# Lets FastAPI run through cPanel Passenger's WSGI entry point.
+a2wsgi==1.10.10

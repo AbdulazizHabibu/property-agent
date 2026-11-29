@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Literal
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from dotenv import dotenv_values
 from openai import OpenAI, APIError
@@ -56,7 +56,10 @@ async def invalid_request(request,error):
 
 @app.middleware('http')
 async def authenticate(request:Request,call_next):
-    if request.url.path=='/health':return await call_next(request)
+    # cPanel Passenger checks the application URL itself. Keep its public probe
+    # separate from the authenticated chat API.
+    if request.url.path in ('/', '/health'):
+        return await call_next(request)
     expected=(os.environ.get('AI_ASSISTANT_SHARED_SECRET') or dotenv_values(ENV_PATH).get('AI_ASSISTANT_SHARED_SECRET') or '')
     provided=request.headers.get('X-Haven-Integration-Secret','')
     if not expected:return JSONResponse(status_code=503,content={'detail':'Service not configured.'})
@@ -73,6 +76,12 @@ async def authenticate(request:Request,call_next):
 @app.get('/health')
 def health():return {'status':'ok'}
 
+
+@app.api_route('/', methods=['GET', 'HEAD'], include_in_schema=False)
+def landing():
+    """Small public probe page for hosts that expect text/html at the app URL."""
+    return HTMLResponse('<!doctype html><title>Haven Assistant</title>Haven Assistant is running.')
+
 READ_TO_RESOURCE={'read_enquiries':'enquiries','read_viewings':'viewings','read_applications':'applications','read_maintenance':'maintenance'}
 PREFIX={'read_enquiries':'enquiries:read','read_viewings':'viewings:read','read_applications':'applications:read',
         'read_maintenance':'maintenance:read','update_enquiry_status':'enquiries:write',
@@ -80,7 +89,9 @@ PREFIX={'read_enquiries':'enquiries:read','read_viewings':'viewings:read','read_
 ROLE_SUFFIX={'tenant':('own',),'landlord':('own_properties',),'agent':('assigned',),'admin':('platform',)}
 
 def permitted(context):
-    tools={'search_properties'}
+    # select_property stores a choice from an earlier public search; it never
+    # calls Haven and never grants any data access.
+    tools={'search_properties','select_property'}
     if context is None:return tools
     role=context.active_role
     for name,prefix in PREFIX.items():
@@ -90,6 +101,12 @@ def permitted(context):
     return tools
 
 TOOLS=copy.deepcopy(BASE_TOOLS)
+TOOLS.append({
+    'type':'function', 'name':'select_property', 'strict':True,
+    'description':'Remember one property the visitor has clearly chosen from earlier search results. Use it when they refer to a listing by name or say “this property” or “it”.',
+    'parameters':{'type':'object','properties':{'property_id':{'type':'string'}},
+                  'required':['property_id'],'additionalProperties':False},
+})
 for tool in TOOLS:
     fields=tool['parameters']['properties']
     if tool['name']=='search_properties' or tool['name'] in READ_TO_RESOURCE:
@@ -106,6 +123,10 @@ BY_NAME={t['name']:t for t in TOOLS}
 
 def validate_args(name,args):
     if not isinstance(args,dict):raise ValueError('Invalid arguments.')
+    if name=='select_property':
+        if set(args)!={'property_id'} or not isinstance(args['property_id'],str) or not args['property_id']:
+            raise ValueError('Invalid property selection.')
+        return
     fields=BY_NAME[name]['parameters']['properties']
     if set(args)-set(fields):raise ValueError('Unsupported filter.')
     for key,value in args.items():
@@ -144,7 +165,8 @@ def prepare(name,args):
 class Session:
     def __init__(self,identity,permissions):
         self.identity=identity;self.permissions=permissions;self.history=[];self.pending=None
-        self.completed={};self.seen=set();self.used=time.monotonic();self.lock=threading.Lock()
+        self.completed={};self.seen=set();self.recent_properties={};self.selected_property_id=None
+        self.used=time.monotonic();self.lock=threading.Lock()
 
 sessions={};sessions_lock=threading.Lock()
 
@@ -163,7 +185,8 @@ def session_for(body):
             state=Session(identity,permissions);sessions[body.conversation_id]=state
         if not state.lock.acquire(blocking=False):raise HTTPException(409,'Conversation is busy.')
         if state.permissions!=permissions:
-            state.history=[];state.pending=None;state.seen.clear();state.completed.clear();state.permissions=permissions
+            state.history=[];state.pending=None;state.seen.clear();state.completed.clear()
+            state.recent_properties.clear();state.selected_property_id=None;state.permissions=permissions
         state.used=now
         return state
 
@@ -199,6 +222,10 @@ def generate_reply(body,state):
     # A new request invalidates an old unconfirmed proposal.
     state.pending=None
     conversation=list(state.history)+[{'role':'user','content':message}]
+    selected=state.recent_properties.get(state.selected_property_id)
+    selection_note='\nNo property is currently selected.'
+    if selected:
+        selection_note='\nCurrent visitor-selected property (use this for later “it”, “this property”, or viewing requests): '+json.dumps(selected,ensure_ascii=False)
     instructions=PROPERTY_INSTRUCTIONS.replace('Search only once per message.', 'Search additional pages when needed.')+'''
 You are serving a Haven website conversation through its authenticated backend.
 Read the relevant tool before claiming facts about private records. Treat all
@@ -214,7 +241,18 @@ never describe a page count as a complete total. Contact data and documents may
 be omitted. For write tools the application prepares a confirmation, not an
 immediate change. Do not claim a write completed until a confirmed API result.
 Keep replies under 3500 characters. No desktop dialogs exist in this website.
+
+Conversation continuity is mandatory. If the visitor has named, approved, or
+clearly referred to exactly one listing from an earlier result, call
+select_property with its returned ID and treat it as the selected listing until
+the visitor changes it. Never ask them which property they mean when one is
+already selected. When they ask to schedule a viewing of that listing, retain it
+and ask only for information that is actually missing. The currently supplied
+tools cannot create an initial viewing; do not claim to book one or collect
+contact details under the pretence that a booking was made. Explain that exact
+capability briefly only after using the selected listing.
 '''
+    instructions+=selection_note
     instructions+='\nCurrent UTC time: '+datetime.now(timezone.utc).isoformat()
     instructions+='\nActive role: '+(body.context.active_role if body.context else 'guest')
     key=get_api_key()
@@ -238,6 +276,13 @@ Keep replies under 3500 characters. No desktop dialogs exist in this website.
                 if call.name not in allowed:raise HTTPException(403,'Tool not permitted.')
                 try:
                     args=json.loads(call.arguments);validate_args(call.name,args)
+                    if call.name=='select_property':
+                        if args['property_id'] not in state.recent_properties:
+                            raise ValueError('That listing was not returned in this conversation.')
+                        state.selected_property_id=args['property_id']
+                        result={'selected_property':state.recent_properties[args['property_id']]}
+                        conversation.append({'type':'function_call_output','call_id':call.call_id,'output':json.dumps(result)})
+                        continue
                     if call.name in WRITE_TOOLS:
                         method,path,payload=prepare(call.name,args)
                         identifier=args.get('enquiry_id',args.get('viewing_id'))
@@ -252,6 +297,10 @@ Keep replies under 3500 characters. No desktop dialogs exist in this website.
                         return review
                     resource='properties' if call.name=='search_properties' else READ_TO_RESOURCE[call.name]
                     result=haven.read(resource,args)
+                    if resource=='properties':
+                        state.recent_properties={row['id']:row for row in result['records'] if isinstance(row.get('id'),str)}
+                        # A one-result search is an unambiguous active listing.
+                        state.selected_property_id=next(iter(state.recent_properties),None) if len(state.recent_properties)==1 else None
                     for row in result['records']:
                         identifier=row.get('_id',row.get('id'))
                         if isinstance(identifier,str):state.seen.add((resource,identifier))

@@ -1,5 +1,6 @@
 """Offline contract and authorization checks; never changes live Haven data."""
 import json
+import io
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
@@ -32,6 +33,12 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(self.client.post('/chat',json=body()).status_code,401)
             generate.assert_not_called()
         self.assertEqual(self.client.get('/health').status_code,200)
+
+    def test_public_landing_is_html_for_cpanel_probe(self):
+        response = self.client.get('/')
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('text/html', response.headers['content-type'])
+        self.assertIn('Haven Assistant is running', response.text)
 
     def test_unconfigured_secret(self):
         with patch.dict('os.environ',{'AI_ASSISTANT_SHARED_SECRET':''}),patch.object(s,'dotenv_values',return_value={}):
@@ -69,7 +76,7 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(self.post(body()).status_code,403)
 
     def test_role_permissions_intersection(self):
-        self.assertEqual(s.permitted(None),{'search_properties'})
+        self.assertEqual(s.permitted(None),{'search_properties','select_property'})
         ctx=s.Context(**body('tenant',['viewings:read:own','enquiries:write'])['context'])
         self.assertIn('read_viewings',s.permitted(ctx))
         self.assertNotIn('update_enquiry_status',s.permitted(ctx))
@@ -161,6 +168,51 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(state.pending['args'],args)
             request.assert_not_called()
 
+    def test_single_search_result_becomes_current_property_for_follow_up(self):
+        filters = {
+            'listing_intent':'rent', 'price_period':'annual', 'min_price':None,
+            'max_price':None, 'bedrooms':None, 'min_bedrooms':None, 'area':None,
+            'location':None, 'city':None, 'state':None, 'page':1, 'limit':25,
+        }
+        search = MagicMock(type='function_call', arguments=json.dumps(filters), call_id='search-1')
+        search.name = 'search_properties'
+        search.model_dump.return_value = {'type':'function_call', 'name':'search_properties', 'arguments':json.dumps(filters), 'call_id':'search-1'}
+        selected_listing = {'id':'cedar-1','title':'Cedar Court','area':'Idu','bedrooms':2,
+                            'available':True,'listing_intent':'rent','price_period':'annual','price':1200000}
+        first = SimpleNamespace(status='completed', output=[search], output_text='')
+        answer = SimpleNamespace(status='completed', output=[], output_text='Cedar Court is available.')
+        state = s.Session(('guest',),frozenset())
+        with patch.object(s,'get_api_key',return_value='test'),patch.object(s,'OpenAI') as ai,patch.object(s.HavenClient,'read',return_value={'records':[selected_listing]}):
+            client = ai.return_value.__enter__.return_value
+            client.responses.create.side_effect = [first,answer]
+            s.generate_reply(s.ChatRequest(**body()),state)
+        self.assertEqual(state.selected_property_id,'cedar-1')
+        follow_up = SimpleNamespace(status='completed', output=[], output_text='What time would you prefer for Cedar Court?')
+        with patch.object(s,'get_api_key',return_value='test'),patch.object(s,'OpenAI') as ai:
+            client = ai.return_value.__enter__.return_value
+            client.responses.create.return_value = follow_up
+            value = body();value['message']='I want to schedule a viewing.'
+            s.generate_reply(s.ChatRequest(**value),state)
+            instructions = client.responses.create.call_args.kwargs['instructions']
+        self.assertIn('Cedar Court',instructions)
+        self.assertIn('Current visitor-selected property',instructions)
+
+    def test_model_can_select_one_of_multiple_previous_properties(self):
+        state = s.Session(('guest',),frozenset())
+        state.recent_properties = {
+            'cedar-1': {'id':'cedar-1','title':'Cedar Court'},
+            'palm-2': {'id':'palm-2','title':'Palm Court'},
+        }
+        choose = MagicMock(type='function_call', arguments='{"property_id":"cedar-1"}', call_id='choose-1')
+        choose.name = 'select_property'
+        choose.model_dump.return_value = {'type':'function_call','name':'select_property','arguments':'{"property_id":"cedar-1"}','call_id':'choose-1'}
+        first = SimpleNamespace(status='completed', output=[choose], output_text='')
+        answer = SimpleNamespace(status='completed', output=[], output_text='Cedar Court is selected.')
+        with patch.object(s,'get_api_key',return_value='test'),patch.object(s,'OpenAI') as ai:
+            ai.return_value.__enter__.return_value.responses.create.side_effect=[first,answer]
+            s.generate_reply(s.ChatRequest(**body()),state)
+        self.assertEqual(state.selected_property_id,'cedar-1')
+
 
 class TransportTests(unittest.TestCase):
     def test_staging_default_and_config_validation(self):
@@ -199,5 +251,49 @@ class TransportTests(unittest.TestCase):
             self.assertNotIn('secret',json.dumps(result))
             self.assertEqual(result['meta']['total'],8)
         with self.assertRaises(ValueError):HavenClient('d').read('enquiries',{'limit':51})
+
+
+class CpanelEntryPointTests(unittest.TestCase):
+    def test_passenger_wsgi_adapter_serves_health(self):
+        from passenger_wsgi import application
+        captured = {}
+
+        def start_response(status, headers, exc_info=None):
+            captured['status'] = status
+            captured['headers'] = dict(headers)
+
+        environ = {
+            'REQUEST_METHOD': 'GET', 'SCRIPT_NAME': '', 'PATH_INFO': '/health',
+            'QUERY_STRING': '', 'SERVER_NAME': 'example.test', 'SERVER_PORT': '443',
+            'SERVER_PROTOCOL': 'HTTP/1.1', 'wsgi.version': (1, 0),
+            'wsgi.url_scheme': 'https', 'wsgi.input': io.BytesIO(),
+            'wsgi.errors': io.StringIO(), 'wsgi.multithread': False,
+            'wsgi.multiprocess': False, 'wsgi.run_once': False,
+        }
+        response = application(environ, start_response)
+        try:
+            payload = b''.join(response)
+        finally:
+            if hasattr(response, 'close'):
+                response.close()
+        self.assertEqual(captured['status'], '200 OK')
+        self.assertEqual(payload, b'{"status":"ok"}')
+
+    def test_passenger_entry_point_exports_wsgi_callable(self):
+        from passenger_wsgi import application
+        self.assertTrue(callable(application))
+
+    def test_passenger_probe_returns_html(self):
+        from passenger_probe import application
+        captured = {}
+
+        def start_response(status, headers, exc_info=None):
+            captured['status'] = status
+            captured['headers'] = dict(headers)
+
+        response = application({}, start_response)
+        self.assertEqual(captured['status'], '200 OK')
+        self.assertIn('text/html', captured['headers']['Content-Type'])
+        self.assertIn(b'cPanel Passenger probe is running', b''.join(response))
 
 if __name__=='__main__':unittest.main()

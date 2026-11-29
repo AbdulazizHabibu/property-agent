@@ -138,3 +138,10 @@ expired delegation, role switching, revoked permissions, paging, write review,
 repeated confirmation, 429 and ambiguous budgets such as '40m for a house'.
 Use staging test accounts and records for writes. Haven's reported 25/25 suite
 is separate from these Python checks and has not been independently rerun here.
+
+## Customer automation roadmap
+
+The current Haven API does not expose an initial viewing-request route or a route
+that sends an enquiry reply. The agent therefore cannot truthfully book a first
+viewing or deliver a message to a customer yet. The exact backend contract needed
+to add those capabilities is in [HAVEN_AGENT_CAPABILITY_REQUEST.md](HAVEN_AGENT_CAPABILITY_REQUEST.md).

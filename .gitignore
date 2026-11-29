@@ -6,6 +6,8 @@ __pycache__/
 !.env.example
 *.py[cod]
 *.log
+passenger_startup_error.log
 .pytest_cache/
 .vscode/
 dist/
+property-agent-cpanel.zip
