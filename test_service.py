@@ -2,6 +2,7 @@
 import json
 import io
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 from fastapi.testclient import TestClient
@@ -50,7 +51,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(response.status_code,200)
         self.assertEqual(response.json(),{
             'reply':'Available homes',
-            'ui':{'property_cards':[],'property_results':None},
+            'ui':{'type':'property_cards','items':[]},
         })
 
     def test_context_requires_token_without_echo(self):
@@ -79,7 +80,7 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(self.post(body()).status_code,403)
 
     def test_role_permissions_intersection(self):
-        self.assertEqual(s.permitted(None),{'search_properties','select_property'})
+        self.assertEqual(s.permitted(None),{'search_properties','select_property','create_viewing_request'})
         ctx=s.Context(**body('tenant',['viewings:read:own','enquiries:write'])['context'])
         self.assertIn('read_viewings',s.permitted(ctx))
         self.assertNotIn('update_enquiry_status',s.permitted(ctx))
@@ -225,11 +226,52 @@ class ServiceTests(unittest.TestCase):
             'property_page_url':'https://haven.example/properties/cedar-1','available':True,
         }]
         card=s.property_cards(rows,'cedar-1')[0]
-        self.assertEqual(card['property_id'],'cedar-1')
-        self.assertEqual(card['price'],{'amount':1200000,'currency':'NGN','period':'annual'})
-        self.assertEqual(card['image_url'],'/images/cedar.jpg')
-        self.assertTrue(card['selected'])
+        self.assertEqual(card['id'],'cedar-1')
+        self.assertEqual(card['valuation'],1200000)
+        self.assertEqual(card['price_period'],'annual')
+        self.assertEqual(card['image'],'/images/cedar.jpg')
         self.assertIsNone(s.property_cards([{**rows[0],'property_page_url':'javascript:alert(1)'}])[0]['property_page_url'])
+
+    def test_guest_viewing_request_uses_selected_property_and_idempotency(self):
+        state=s.Session(('guest',),frozenset())
+        state.selected_property_id='cedar-1'
+        state.recent_properties={'cedar-1':{'id':'cedar-1','title':'Cedar Court','listing_intent':'rent','available':True}}
+        when=(datetime.now(timezone.utc)+timedelta(days=2)).astimezone().isoformat()
+        args={'scheduled_at':when,'full_name':'Ada Okafor','email':'ada@example.test','phone':'+2348000000000','note':None}
+        call=MagicMock(type='function_call',arguments=json.dumps(args),call_id='viewing-1')
+        call.name='create_viewing_request';call.model_dump.return_value={}
+        response=SimpleNamespace(status='completed',output=[call],output_text='')
+        with patch.object(s,'get_api_key',return_value='test'),patch.object(s,'OpenAI') as ai,patch.object(s.HavenClient,'request',return_value={'success':True,'data':{'status':'requested','viewing_id':'v1'}}) as request:
+            ai.return_value.__enter__.return_value.responses.create.return_value=response
+            reply=s.generate_reply(s.ChatRequest(**body()),state)
+        self.assertIn('Cedar Court',reply)
+        self.assertEqual(request.call_args.args[0],'/viewing-requests')
+        self.assertTrue(request.call_args.kwargs['public'])
+        self.assertEqual(request.call_args.kwargs['action_id'],s.direct_action_key(state,'create_viewing_request',{'property_id':'cedar-1',**args}))
+
+    def test_automatic_enquiry_event_reads_then_delivers_email(self):
+        event=s.EnquiryCreatedEvent(event='enquiry.created',event_id='event-1',occurred_at='2026-11-29T10:00:00Z',
+            enquiry_id='enquiry-1',context=body('landlord',['enquiries:read:own_properties','enquiries:reply:own_properties'])['context'],delegation_token='delegation')
+        completed=SimpleNamespace(status='completed',output_text='Thank you for your enquiry. We will respond shortly.')
+        with patch.object(s,'get_api_key',return_value='test'),patch.object(s.HavenClient,'read',return_value={'records':[{'_id':'enquiry-1','message':'Is Saturday available?'}]}),patch.object(s.HavenClient,'request',return_value={'success':True,'data':{'delivery_status':'delivered'}}) as request,patch.object(s,'OpenAI') as ai:
+            ai.return_value.__enter__.return_value.responses.create.return_value=completed
+            outcome=s.generate_automatic_enquiry_reply(event)
+        self.assertEqual(outcome,{'status':'processed','delivery_status':'delivered'})
+        self.assertEqual(request.call_args.args[0],'/enquiries/enquiry-1/replies')
+        self.assertEqual(request.call_args.args[2]['channel'],'email')
+        self.assertEqual(request.call_args.kwargs['action_id'],'enquiry-event-1')
+
+    def test_enquiry_event_requires_shared_secret_and_returns_delivery_state(self):
+        payload={
+            'event':'enquiry.created','event_id':'event-2','occurred_at':'2026-11-29T10:00:00Z',
+            'enquiry_id':'enquiry-2','context':body('landlord',['enquiries:read:own_properties','enquiries:reply:own_properties'])['context'],
+            'delegation_token':'delegation',
+        }
+        self.assertEqual(self.client.post('/events/enquiry-created',json=payload).status_code,401)
+        with patch.object(s,'generate_automatic_enquiry_reply',return_value={'status':'processed','delivery_status':'delivered'}):
+            response=self.client.post('/events/enquiry-created',json=payload,headers=self.headers)
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.json(),{'status':'processed','delivery_status':'delivered'})
 
 
 class TransportTests(unittest.TestCase):

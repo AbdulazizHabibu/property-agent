@@ -81,6 +81,7 @@ def normalize_property(listing):
     )
     return {
         "id": str(identifier),
+        "listing_kind": listing.get("listing_kind") if listing.get("listing_kind") in ("property", "house") else "property",
         "title": listing.get("name") or "Untitled property",
         "property_type": listing.get("type"),
         "area": area,
